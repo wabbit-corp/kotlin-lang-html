@@ -97,18 +97,7 @@ sealed class HtmlToken<out Span> {
         }
 
         val defaultResolvedEntity: String
-            get() =
-                when {
-                    name.value == "amp" -> "&"
-                    name.value == "lt" -> "<"
-                    name.value == "gt" -> ">"
-                    name.value == "apos" -> "'"
-                    name.value == "quot" -> "\""
-                    name.value == "nbsp" -> " "
-                    name.value.startsWith("#x") -> name.value.substring(2).toInt(16).toChar().toString()
-                    name.value.startsWith("#") -> name.value.substring(1).toInt().toChar().toString()
-                    else -> "&${name.value};"
-                }
+            get() = decodeHtmlCharacterReference(name.value) ?: "&${name.value};"
     }
 
     @Serializable

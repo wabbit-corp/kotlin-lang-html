@@ -139,45 +139,49 @@ private fun <Span : TextSpan> CharInput<Span>.nextToken(): HtmlToken<Span> {
                 else -> scanText(tokenStart)
             }
         }
-        '&' -> scanEntityRef(tokenStart)
+        '&' ->
+            tryScanEntityRef()
+                ?: run {
+                    advance()
+                    scanText(tokenStart)
+                }
         else -> scanText(tokenStart)
     }
 }
 
-private fun <Span : TextSpan> CharInput<Span>.scanEntityRef(
-    tokenStart: CharInput.Mark,
-): HtmlToken<Span> {
-    check(current == '&')
-    advance()
-
-    if (current == '#') {
+private fun <Span : TextSpan> CharInput<Span>.tryScanEntityRef(): HtmlToken.EntityRef<Span>? =
+    withMark { tokenStart ->
+        if (current != '&') return@withMark null
         advance()
-        if (current == 'x' || current == 'X') {
-            advance()
-            if (!current.isHexDigit()) return scanText(tokenStart)
-            val start = mark()
-            while (current.isHexDigit()) advance()
-            if (current != ';') return scanText(tokenStart)
-            val digits = capture(start).raw
-            advance()
-            return HtmlToken.EntityRef(Spanned(capture(tokenStart), "#x$digits"))
-        } else if (current.isDigit()) {
-            val start = mark()
-            while (current.isDigit()) advance()
-            if (current != ';') return scanText(tokenStart)
-            val digits = capture(start).raw
-            advance()
-            return HtmlToken.EntityRef(Spanned(capture(tokenStart), "#$digits"))
-        } else {
-            return scanText(tokenStart)
-        }
-    }
 
-    val name = readIdentifier() ?: return scanText(tokenStart)
-    if (current != ';') return scanText(tokenStart)
-    advance()
-    return HtmlToken.EntityRef(Spanned(capture(tokenStart), name.value))
-}
+        if (current == '#') {
+            advance()
+            if (current == 'x' || current == 'X') {
+                advance()
+                if (!current.isHexDigit()) return@withMark null
+                val start = mark()
+                while (current.isHexDigit()) advance()
+                if (current != ';') return@withMark null
+                val digits = capture(start).raw
+                advance()
+                return@withMark HtmlToken.EntityRef(Spanned(capture(tokenStart), "#x$digits"))
+            } else if (current.isDigit()) {
+                val start = mark()
+                while (current.isDigit()) advance()
+                if (current != ';') return@withMark null
+                val digits = capture(start).raw
+                advance()
+                return@withMark HtmlToken.EntityRef(Spanned(capture(tokenStart), "#$digits"))
+            } else {
+                return@withMark null
+            }
+        }
+
+        val name = readIdentifier() ?: return@withMark null
+        if (current != ';') return@withMark null
+        advance()
+        HtmlToken.EntityRef(Spanned(capture(tokenStart), name.value))
+    }
 
 private fun <Span : TextSpan> CharInput<Span>.scanText(
     tokenStart: CharInput.Mark,
@@ -386,6 +390,13 @@ private fun <Span : TextSpan> CharInput<Span>.readUnquotedAttrValue(
 }
 
 class HtmlScanner<Span : TextSpan>(val input: CharInput<Span>) {
+    private enum class TextMode {
+        DATA,
+        RAWTEXT,
+        RCDATA,
+    }
+
+    private var textMode: TextMode = TextMode.DATA
     private var rawTextTag: String? = null
 
     var current: HtmlToken<Span> = nextToken()
@@ -396,12 +407,26 @@ class HtmlScanner<Span : TextSpan>(val input: CharInput<Span>) {
 
     fun enterRawText(tagName: String) {
         rawTextTag = tagName.lowercase()
+        textMode = TextMode.RAWTEXT
     }
 
-    private fun nextToken(): HtmlToken<Span> {
-        val tagName = rawTextTag
-        return if (tagName != null) nextRawTextToken(tagName) else input.nextToken()
+    fun enterRcdata(tagName: String) {
+        rawTextTag = tagName.lowercase()
+        textMode = TextMode.RCDATA
     }
+
+    private fun nextToken(): HtmlToken<Span> =
+        when (textMode) {
+            TextMode.DATA -> input.nextToken()
+            TextMode.RAWTEXT -> nextRawTextToken(rawTextTag!!)
+            TextMode.RCDATA -> nextRcdataToken(rawTextTag!!)
+        }
+
+    private fun isClosingTagAhead(tagName: String): Boolean =
+        input.current == '<' &&
+            input.peek(1) == '/' &&
+            input.peekN(2, tagName.length)?.equals(tagName, ignoreCase = true) == true &&
+            input.peek(2 + tagName.length).isTagBoundary()
 
     private fun nextRawTextToken(tagName: String): HtmlToken<Span> {
         val start = input.mark()
@@ -409,20 +434,56 @@ class HtmlScanner<Span : TextSpan>(val input: CharInput<Span>) {
             when {
                 input.current == CharInput.EOB -> {
                     val span = input.capture(start)
+                    textMode = TextMode.DATA
+                    rawTextTag = null
                     return if (span.raw.isEmpty()) HtmlToken.EOF(input.pos()) else HtmlToken.Text(Spanned(span, span.raw))
                 }
-                input.current == '<' &&
-                    input.peek(1) == '/' &&
-                    input.peekN(2, tagName.length)?.equals(tagName, ignoreCase = true) == true &&
-                    input.peek(2 + tagName.length).isTagBoundary() -> {
-                        val span = input.capture(start)
-                        return if (span.raw.isEmpty()) {
-                            rawTextTag = null
-                            input.nextToken()
-                        } else {
-                            HtmlToken.Text(Spanned(span, span.raw))
-                        }
+                isClosingTagAhead(tagName) -> {
+                    val span = input.capture(start)
+                    return if (span.raw.isEmpty()) {
+                        textMode = TextMode.DATA
+                        rawTextTag = null
+                        input.nextToken()
+                    } else {
+                        HtmlToken.Text(Spanned(span, span.raw))
                     }
+                }
+                else -> input.advance()
+            }
+        }
+    }
+
+    private fun nextRcdataToken(tagName: String): HtmlToken<Span> {
+        val start = input.mark()
+        while (true) {
+            when {
+                input.current == CharInput.EOB -> {
+                    val span = input.capture(start)
+                    textMode = TextMode.DATA
+                    rawTextTag = null
+                    return if (span.raw.isEmpty()) HtmlToken.EOF(input.pos()) else HtmlToken.Text(Spanned(span, span.raw))
+                }
+                isClosingTagAhead(tagName) -> {
+                    val span = input.capture(start)
+                    return if (span.raw.isEmpty()) {
+                        textMode = TextMode.DATA
+                        rawTextTag = null
+                        input.nextToken()
+                    } else {
+                        HtmlToken.Text(Spanned(span, span.raw))
+                    }
+                }
+                input.current == '&' -> {
+                    if (input.pos() != start.pos) {
+                        val span = input.capture(start)
+                        return HtmlToken.Text(Spanned(span, span.raw))
+                    }
+                    val entity = input.tryScanEntityRef()
+                    if (entity != null) {
+                        return entity
+                    }
+                    input.advance()
+                }
                 else -> input.advance()
             }
         }

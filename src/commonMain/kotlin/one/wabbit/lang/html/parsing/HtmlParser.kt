@@ -59,7 +59,9 @@ private val voidTags =
         "wbr",
     )
 
-private val rawTextTags = setOf("script", "style", "textarea", "title")
+private val rawTextTags = setOf("script", "style")
+
+private val rcdataTags = setOf("title", "textarea")
 
 private val implicitlyClosedAtEof =
     setOf(
@@ -155,20 +157,62 @@ private fun shouldImplicitlyCloseForEnd(
         else -> false
     }
 
-private fun <Span> closeImplicitTag(
-    stack: MutableList<StackElement<Span>>,
-    spanLike: SpanLike<Span>,
-) {
-    val tag = stack.removeLast()
-    stack.last().add(HtmlElement.Tag(tag.openToken!!, null, tag.children), spanLike)
-}
-
 internal fun <Span : TextSpan> parseHtmlDocument(
     scanner: HtmlScanner<Span>,
     spanLike: SpanLike<Span>,
 ): HtmlDocument<Span> {
     val stack = mutableListOf<StackElement<Span>>()
     stack.add(StackElement(null))
+    val openIndicesByName = HashMap<String, MutableList<Int>>()
+
+    fun pushElement(openToken: HtmlToken.OpeningTag<Span>) {
+        val index = stack.size
+        stack.add(StackElement(openToken))
+        openIndicesByName.getOrPut(openToken.name.value) { mutableListOf() }.add(index)
+    }
+
+    fun popElement(): StackElement<Span> {
+        val element = stack.removeAt(stack.lastIndex)
+        val openName = element.openToken?.name?.value
+        if (openName != null) {
+            val indices = openIndicesByName[openName]
+            if (indices != null) {
+                indices.removeAt(indices.lastIndex)
+                if (indices.isEmpty()) {
+                    openIndicesByName.remove(openName)
+                }
+            }
+        }
+        return element
+    }
+
+    fun closeImplicitTag() {
+        val tag = popElement()
+        stack.last().add(HtmlElement.Tag(tag.openToken!!, null, tag.children), spanLike)
+    }
+
+    fun unwindAbove(targetIndex: Int, isImplicitlyClosed: (String) -> Boolean) {
+        var currentOwner = stack[targetIndex]
+        val implicitPairs = mutableListOf<Pair<StackElement<Span>, StackElement<Span>>>()
+        for (i in (targetIndex + 1) until stack.size) {
+            val elem = stack[i]
+            val openToken = elem.openToken!!
+            if (isImplicitlyClosed(openToken.name.value)) {
+                implicitPairs.add(currentOwner to elem)
+                currentOwner = elem
+            } else {
+                currentOwner.add(HtmlElement.UnclosedTag(openToken), spanLike)
+                currentOwner.addAll(elem.children, spanLike)
+            }
+        }
+        for (i in implicitPairs.lastIndex downTo 0) {
+            val (parentOwner, elem) = implicitPairs[i]
+            parentOwner.add(HtmlElement.Tag(elem.openToken!!, null, elem.children), spanLike)
+        }
+        while (stack.lastIndex > targetIndex) {
+            popElement()
+        }
+    }
 
     while (true) {
         when (val token = scanner.current) {
@@ -190,23 +234,24 @@ internal fun <Span : TextSpan> parseHtmlDocument(
             }
             is HtmlToken.OpeningTag<Span> -> {
                 while (stack.size > 1 && shouldImplicitlyCloseForStart(stack.last().openToken!!.name.value, token.name.value)) {
-                    closeImplicitTag(stack, spanLike)
+                    closeImplicitTag()
                 }
 
                 if (token.closing || token.name.value in voidTags) {
                     stack.last().add(HtmlElement.Tag(token, null, emptyList()), spanLike)
                     scanner.advance()
                 } else {
-                    stack.add(StackElement(token))
-                    scanner.advance()
-                    if (token.name.value in rawTextTags) {
-                        scanner.enterRawText(token.name.value)
+                    pushElement(token)
+                    when (token.name.value) {
+                        in rawTextTags -> scanner.enterRawText(token.name.value)
+                        in rcdataTags -> scanner.enterRcdata(token.name.value)
                     }
+                    scanner.advance()
                 }
             }
             is HtmlToken.ClosingTag<Span> -> {
                 while (stack.size > 1 && shouldImplicitlyCloseForEnd(stack.last().openToken!!.name.value, token.name.value)) {
-                    closeImplicitTag(stack, spanLike)
+                    closeImplicitTag()
                 }
 
                 val lastTag = stack.last()
@@ -217,45 +262,31 @@ internal fun <Span : TextSpan> parseHtmlDocument(
                 }
 
                 if (lastTag.openToken.name.value == token.name.value) {
-                    stack.removeLast()
+                    popElement()
                     stack.last().add(HtmlElement.Tag(lastTag.openToken, token, lastTag.children), spanLike)
                     scanner.advance()
                     continue
                 }
 
-                val index = stack.indexOfLast { it.openToken?.name?.value == token.name.value }
+                val index = openIndicesByName[token.name.value]?.lastOrNull() ?: -1
                 if (index == -1) {
                     lastTag.add(HtmlElement.UnopenedTag(token), spanLike)
                     scanner.advance()
                     continue
                 }
 
-                while (stack.lastIndex > index) {
-                    val tag = stack.removeLast()
-                    if (
-                        shouldImplicitlyCloseForEnd(tag.openToken!!.name.value, token.name.value) ||
-                        tag.openToken.name.value in implicitlyClosedAtEof
-                    ) {
-                        stack.last().add(HtmlElement.Tag(tag.openToken, null, tag.children), spanLike)
-                    } else {
-                        stack.last().add(HtmlElement.UnclosedTag(tag.openToken), spanLike)
-                        stack.last().addAll(tag.children, spanLike)
-                    }
+                unwindAbove(index) { openName ->
+                    shouldImplicitlyCloseForEnd(openName, token.name.value) ||
+                        openName in implicitlyClosedAtEof
                 }
 
-                val tag = stack.removeLast()
+                val tag = popElement()
                 stack.last().add(HtmlElement.Tag(tag.openToken!!, token, tag.children), spanLike)
                 scanner.advance()
             }
             is HtmlToken.EOF<Span> -> {
-                while (stack.size > 1) {
-                    val last = stack.removeLast()
-                    if (last.openToken!!.name.value in implicitlyClosedAtEof) {
-                        stack.last().add(HtmlElement.Tag(last.openToken, null, last.children), spanLike)
-                    } else {
-                        stack.last().add(HtmlElement.UnclosedTag(last.openToken), spanLike)
-                        stack.last().addAll(last.children, spanLike)
-                    }
+                if (stack.size > 1) {
+                    unwindAbove(0) { openName -> openName in implicitlyClosedAtEof }
                 }
                 return HtmlDocument(stack.single().children)
             }

@@ -130,4 +130,47 @@ class HtmlParserSpec {
         assertTrue(doc.descendantTags().isNotEmpty())
         assertTrue(containsUnopenedTag(doc.children))
     }
+
+    @Test
+    fun parser_handlesEmptyAndNonEmptyRawTextElementsWithoutSwallowingSiblings() {
+        val emptyDoc = HtmlDocument.parseWithTextOnlySpans("<div><textarea></textarea><p>Atlas</p></div>")
+        val emptyRoot = emptyDoc.root
+        val emptyTextarea = assertNotNull(emptyRoot.child("textarea"))
+        val emptyParagraph = assertNotNull(emptyRoot.child("p"))
+        assertEquals("", emptyTextarea.innerText())
+        assertEquals("Atlas", emptyParagraph.innerText())
+
+        val nonEmptyDoc = HtmlDocument.parseWithTextOnlySpans("<div><textarea>hello</textarea><p>Atlas</p></div>")
+        val nonEmptyRoot = nonEmptyDoc.root
+        val nonEmptyTextarea = assertNotNull(nonEmptyRoot.child("textarea"))
+        val nonEmptyParagraph = assertNotNull(nonEmptyRoot.child("p"))
+        assertEquals("hello", nonEmptyTextarea.innerText())
+        assertEquals("Atlas", nonEmptyParagraph.innerText())
+
+        val tagLikeScriptDoc = HtmlDocument.parseWithTextOnlySpans("<div><script><span>x</span></script><p>After</p></div>")
+        val script = assertNotNull(tagLikeScriptDoc.root.child("script"))
+        val after = assertNotNull(tagLikeScriptDoc.root.child("p"))
+        assertEquals("<span>x</span>", script.innerText())
+        assertEquals("After", after.innerText())
+    }
+
+    @Test
+    fun parser_decodesNbspAsNonBreakingSpaceAndHandlesSupplementaryAndInvalidNumericEntities() {
+        val doc =
+            HtmlDocument.parseWithTextOnlySpans(
+                "<p>a&nbsp;b &#x1F600; &#128512; &#99999999999999; &#xD800; &#0;</p>",
+            )
+        assertEquals(
+            "a\u00A0b \uD83D\uDE00 \uD83D\uDE00 &#99999999999999; &#xD800; &#0;",
+            doc.root.innerText(),
+        )
+    }
+
+    @Test
+    fun parser_unmatchedClosingTagsStayLinearWithDeepOpenStack() {
+        val depth = 20_000
+        val html = "<div>".repeat(depth) + "</aside>".repeat(depth)
+        val doc = HtmlDocument.parseWithTextOnlySpans(html)
+        assertEquals(depth * 2, doc.children.size)
+    }
 }

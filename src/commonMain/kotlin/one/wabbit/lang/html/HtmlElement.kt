@@ -132,10 +132,18 @@ sealed interface HtmlElement<Span> {
         ): HtmlElement.Tag<Span>? = descendantTags().firstOrNull(predicate)
 
         fun innerText(): String {
+            val rawOnly = name == "script" || name == "style"
             val result = StringBuilder()
             for (child in children) {
                 when (child) {
-                    is HtmlElement.Text -> result.append(child.token.text.value)
+                    is HtmlElement.Text -> {
+                        val value = child.token.text.value
+                        if (rawOnly || '&' !in value) {
+                            result.append(value)
+                        } else {
+                            result.append(decodeHtmlCharacterReferences(value, inAttribute = false).text)
+                        }
+                    }
                     is HtmlElement.EntityRef -> result.append(child.defaultResolvedEntity)
                     is HtmlElement.Comment -> continue
                     is HtmlElement.Declaration -> continue
