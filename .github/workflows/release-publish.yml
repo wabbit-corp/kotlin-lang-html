@@ -14,7 +14,8 @@ env:
 
 jobs:
   publish:
-    runs-on: ubuntu-latest
+    # Keep the JVM, Android and Apple artifacts in one release.
+    runs-on: macos-15
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -28,14 +29,10 @@ jobs:
           java-version: "21"
           cache: gradle
 
-      - name: Install shell test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y zsh
-
-
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools platforms;android-34 build-tools;34.0.0
 
       - name: Ensure Gradle wrapper is executable
         run: chmod +x ./gradlew
